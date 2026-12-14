@@ -6,18 +6,30 @@ import re
 import os
 import math
 import textwrap
+from collections import Counter
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 
 # --- CONFIGURAZIONE DI SISTEMA ---
-st.set_page_config(page_title="Trasporti App v8.9", layout="centered")
-st.caption("Versione Sistema: 8.9 (Doppio Foglio Excel per Dati Extra e Viaggi)")
+st.set_page_config(page_title="Trasporti App v8.9.1", layout="centered")
+st.caption("Versione Sistema: 8.9.1 (Doppio Foglio Excel per Dati Extra e Viaggi)")
 
-PASSWORD_CLIENTE = "Trasporti2024!"
+# La password NON è più nel codice: si imposta nei Secrets di Streamlit Cloud
+# (Manage app > Settings > Secrets) con la riga:  PASSWORD_CLIENTE = "..."
+def _leggi_password():
+    try:
+        return st.secrets["PASSWORD_CLIENTE"]
+    except Exception:
+        return None
+
+PASSWORD_CLIENTE = _leggi_password()
 
 def check_password():
     if "password_corretta" not in st.session_state:
         st.session_state["password_corretta"] = False
+    if not PASSWORD_CLIENTE:
+        st.error("Configurazione mancante: impostare PASSWORD_CLIENTE nei Secrets dell'app.")
+        return False
     if not st.session_state["password_corretta"]:
         st.warning("🔒 Area Riservata. Inserisci la password.")
         pwd_inserita = st.text_input("Password", type="password")
@@ -243,6 +255,73 @@ def formatta_excel_valsecchi(writer, sheet_name, is_casati=False, cliente_nome="
                     c.alignment = align_right_wrap
 
 
+# --- FUNZIONI DI LETTURA E PULIZIA DATI (v8.9.1) ---
+def _is_xlsx(f):
+    return f.name.lower().endswith('.xlsx')
+
+def leggi_tabella(f, dtype=None, nrows=None):
+    """Legge xlsx o csv. Il csv accetta sia ',' sia ';' come separatore."""
+    f.seek(0)
+    if _is_xlsx(f):
+        return pd.read_excel(f, dtype=dtype, nrows=nrows)
+    raw = f.read()
+    try:
+        testo = raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        testo = raw.decode('cp1252')
+    return pd.read_csv(io.StringIO(testo), dtype=dtype, nrows=nrows, sep=None, engine='python')
+
+def _a_numero(v):
+    """Converte importi testuali all'italiana ('1.234,50', '12,5 €') in numeri. Lascia invariato il resto."""
+    if not isinstance(v, str):
+        return v
+    s = v.strip().replace('€', '').replace(' ', '')
+    if s == '':
+        return None
+    if ',' in s:
+        s = s.replace('.', '').replace(',', '.')
+    try:
+        return float(s)
+    except ValueError:
+        return v
+
+def converti_importi(df):
+    for c in df.columns:
+        cu = str(c).upper()
+        if any(x in cu for x in ['TARIFFA', 'TOTALE']) and not pd.api.types.is_numeric_dtype(df[c]):
+            df[c] = df[c].map(_a_numero)
+    return df
+
+def converti_date(serie):
+    """Date testuali tipo 03/04/2026 lette come giorno/mese (formato italiano)."""
+    if not pd.api.types.is_datetime64_any_dtype(serie):
+        campione = serie.dropna()
+        if not campione.empty and isinstance(campione.iloc[0], str) and not campione.iloc[0].strip()[:4].isdigit():
+            return pd.to_datetime(serie, errors='coerce', dayfirst=True)
+    return pd.to_datetime(serie, errors='coerce')
+
+def unisci_colonne_duplicate(df):
+    """Se due colonne del gestionale finiscono sullo stesso nome (es. DDT e N. DDT), le unisce."""
+    if not df.columns.duplicated().any():
+        return df
+    unite = {}
+    for nome in df.columns[df.columns.duplicated()].unique():
+        blocco = df.loc[:, df.columns == nome].astype(object)
+        unite[nome] = blocco.bfill(axis=1).iloc[:, 0]
+    df = df.loc[:, ~df.columns.duplicated()].copy()
+    for nome, serie in unite.items():
+        df[nome] = serie
+    return df
+
+def nome_univoco(nome, usati):
+    base, n = nome, 2
+    while nome.upper() in usati:
+        nome = f"{base} ({n})"
+        n += 1
+    usati.add(nome.upper())
+    return nome
+
+
 # --- INTERFACCIA WEB ---
 try: st.image("logo.png" if os.path.exists("logo.png") else "LOGO.jpg", width=250)
 except: pass
@@ -254,9 +333,10 @@ uploaded_anagrafica = st.file_uploader("2. Carica Anagrafiche Clienti (Opzionale
 
 if uploaded_file and st.button("🚀 GENERA DOCUMENTI FISCALI", type="primary"):
     try:
+        avvisi = []
         anagrafiche = {}
         if uploaded_anagrafica:
-            df_ana = pd.read_excel(uploaded_anagrafica) if uploaded_anagrafica.name.endswith('.xlsx') else pd.read_csv(uploaded_anagrafica)
+            df_ana = leggi_tabella(uploaded_anagrafica)
             df_ana.columns = df_ana.columns.str.strip().str.upper()
             
             col_target = None
@@ -271,19 +351,16 @@ if uploaded_file and st.button("🚀 GENERA DOCUMENTI FISCALI", type="primary"):
                     df_ana[col_target].astype(str).str.strip()
                 ))
 
-        if uploaded_file.name.endswith('.xlsx'):
-            hdr = pd.read_excel(uploaded_file, nrows=0).columns
-            uploaded_file.seek(0)
-            dtypes = {c: str for c in hdr if 'DDT' in c.upper() and 'DATA' not in c.upper()}
-            df = pd.read_excel(uploaded_file, dtype=dtypes)
-        else:
-            hdr = pd.read_csv(uploaded_file, nrows=0).columns
-            uploaded_file.seek(0)
-            dtypes = {c: str for c in hdr if 'DDT' in c.upper() and 'DATA' not in c.upper()}
-            df = pd.read_csv(uploaded_file, dtype=dtypes)
-            
-        df.columns = df.columns.str.strip().str.upper()
+        hdr = leggi_tabella(uploaded_file, nrows=0).columns
+        dtypes = {c: str for c in hdr if 'DDT' in str(c).upper() and 'DATA' not in str(c).upper()}
+        df = leggi_tabella(uploaded_file, dtype=dtypes)
+
+        df.columns = df.columns.astype(str).str.strip().str.upper()
         df = df.loc[:, ~df.columns.str.contains('^UNNAMED', na=False)]
+        df = converti_importi(df)
+
+        if 'CLIENTE' not in df.columns:
+            raise ValueError(f"colonna CLIENTE non trovata nel file. Colonne lette: {', '.join(df.columns)}")
 
         mappa = {
             'DITTA PRESA': 'DITTA PRESA', 'DITTA DI CARICO': 'DITTA PRESA',
@@ -294,23 +371,36 @@ if uploaded_file and st.button("🚀 GENERA DOCUMENTI FISCALI", type="primary"):
             'DDT': 'N. DDT', 'N. DDT': 'N. DDT',
             'TARIFFA': 'TARIFFA', 'TOTALE': 'TOTALE', 'DATA DDT': 'DATA DDT'
         }
-        df_mapped = df.rename(columns=mappa)
-        
+        df_mapped = unisci_colonne_duplicate(df.rename(columns=mappa))
+
         if 'DATA DDT' in df_mapped.columns:
-            df_mapped['DATA DDT'] = pd.to_datetime(df_mapped['DATA DDT'], errors='coerce').dt.date
+            df_mapped['DATA DDT'] = converti_date(df_mapped['DATA DDT']).dt.date
 
         cols_ordinate = ['DITTA PRESA', 'LUOGO PRESA', 'DESTINAZIONE FINALE', 'VARIE', "QUANTITA'", 'TARIFFA', 'TOTALE', 'N. DDT', 'DATA DDT']
         cols_presenti = [c for c in cols_ordinate if c in df_mapped.columns]
 
+        # Mese di riferimento = mese più frequente tra i DDT (non più la prima riga)
         first_valid = df_mapped['DATA DDT'].dropna() if 'DATA DDT' in df_mapped.columns else pd.Series()
-        mese_str = first_valid.iloc[0].strftime("%Y-%m") if not first_valid.empty else "MESE_IGNOTO"
+        conteggio_mesi = Counter(d.strftime("%Y-%m") for d in first_valid)
+        mese_str = conteggio_mesi.most_common(1)[0][0] if conteggio_mesi else "MESE_IGNOTO"
+        if len(conteggio_mesi) > 1:
+            dettaglio = ", ".join(f"{m} ({n} DDT)" for m, n in sorted(conteggio_mesi.items()))
+            avvisi.append(f"Il file contiene DDT di più mesi: {dettaglio}. Archivio intestato a {mese_str}.")
 
+        # Righe senza cliente: prima venivano scartate in silenzio
+        senza_cliente = df_mapped[df_mapped['CLIENTE'].isna()]
+        if not senza_cliente.empty:
+            rif = senza_cliente['N. DDT'].dropna().astype(str).tolist() if 'N. DDT' in senza_cliente.columns else []
+            avvisi.append(f"{len(senza_cliente)} viaggi SENZA CLIENTE non sono stati inclusi in nessun file"
+                          + (f" (DDT: {', '.join(rif)})" if rif else "") + ". Completare il gestionale e rigenerare.")
+
+        nomi_clienti, nomi_autisti = set(), set()
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED, False) as zip_file:
-            
+
             # --- 1. FILE CLIENTI ---
             for cliente, group in df_mapped.groupby('CLIENTE'):
-                safe_cliente = re.sub(r'[\\/*?:"<>|]', "", str(cliente)).strip()
+                safe_cliente = nome_univoco(re.sub(r'[\\/*?:"<>|]', "", str(cliente)).strip(), nomi_clienti)
                 buf = io.BytesIO()
                 
                 with pd.ExcelWriter(buf, engine='openpyxl') as writer:
@@ -330,8 +420,11 @@ if uploaded_file and st.button("🚀 GENERA DOCUMENTI FISCALI", type="primary"):
 
             # --- 2. FILE AUTISTI ---
             if 'AUTISTA ALLO SCARICO' in df.columns:
+                n_senza_autista = int(df['AUTISTA ALLO SCARICO'].isna().sum())
+                if n_senza_autista:
+                    avvisi.append(f"{n_senza_autista} viaggi SENZA AUTISTA ALLO SCARICO non compaiono nei file autisti.")
                 for autista, group in df.groupby('AUTISTA ALLO SCARICO'):
-                    safe_autista = re.sub(r'[\\/*?:"<>|]', "", str(autista)).strip()
+                    safe_autista = nome_univoco(re.sub(r'[\\/*?:"<>|]', "", str(autista)).strip(), nomi_autisti)
                     buf = io.BytesIO()
                     
                     with pd.ExcelWriter(buf, engine='openpyxl') as writer:
@@ -341,6 +434,8 @@ if uploaded_file and st.button("🚀 GENERA DOCUMENTI FISCALI", type="primary"):
                     zip_file.writestr(f"Autisti/Scarico_{safe_autista}_{mese_str}.xlsx", buf.getvalue())
 
         st.success("✅ File bi-foglio strutturati con successo! Pronto per l'esportazione PDF unificata.")
+        for a in avvisi:
+            st.warning("⚠️ " + a)
         st.download_button("📥 SCARICA ARCHIVIO COMPLETO", zip_buffer.getvalue(), f"Trasporti_Valsecchi_{mese_str}.zip", "application/zip")
 
     except Exception as e:
